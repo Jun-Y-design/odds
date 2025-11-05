@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>競馬オッズ — スロット式（同時減速）</title>
+<style>
+  :root{
+    --bg:#111; --panel:#171717; --text:#fff; --gold:#ffd54a;
+  }
+  html,body{height:100%;margin:0;font-family:system-ui,-apple-system,"Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif;background:var(--bg);color:var(--text)}
+  .wrap{min-height:100%;display:flex;flex-direction:column;align-items:center;padding:28px;box-sizing:border-box}
+  h1{margin:0 0 18px 0;font-size:20px}
+  .reels{display:flex;gap:18px;align-items:center;flex-wrap:wrap;justify-content:center}
+  .horse{width:220px;border-radius:12px;padding:12px;background:linear-gradient(180deg,rgba(255,255,255,0.02),rgba(255,255,255,0.01));box-shadow:0 6px 18px rgba(0,0,0,0.6);display:flex;flex-direction:column;align-items:center}
+  .label{font-weight:800;margin-bottom:8px;font-size:18px}
+  /* slot window: item height 64px and window height 64px => visible item centered */
+  .slot-window{width:100%;height:64px;overflow:hidden;border-radius:10px;background:var(--panel);display:flex;align-items:center;justify-content:center;position:relative}
+  .track{display:flex;flex-direction:column;position:absolute;top:0;left:0;right:0;will-change:transform}
+  .item{height:64px;display:flex;align-items:center;justify-content:center;font-size:28px;font-weight:800;line-height:1}
+  .controls{display:flex;gap:8px;margin-top:10px;width:100%}
+  button{flex:1;padding:10px;border-radius:10px;border:0;background:#222;color:var(--text);font-size:15px;touch-action:manipulation}
+  .global{margin-top:20px;display:flex;gap:10px}
+  .red .label{color:#ff6b6b} .blue .label{color:#60a5fa} .green .label{color:#7ee787} .yellow .label{color:var(--gold)}
+  /* final highlight animation */
+  .final { color: var(--gold); transform: scale(1.45); transition: transform 0.32s, color 0.32s; }
+  .horse.highlight{box-shadow:0 0 28px rgba(255,215,74,0.55)}
+  @media (max-width:900px){
+    .horse{width:170px}
+    .item{font-size:22px;height:56px}
+    .slot-window{height:56px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>競馬オッズ自動決定（スロット式 — 同時減速）</h1>
+
+  <div class="reels" id="reels">
+    <div class="horse red" data-horse="red">
+      <div class="label">赤</div>
+      <div class="slot-window"><div class="track" id="track-red"></div></div>
+      <div class="controls"><button data-action="toggle" data-horse="red">スタート / ストップ</button></div>
+    </div>
+
+    <div class="horse blue" data-horse="blue">
+      <div class="label">青</div>
+      <div class="slot-window"><div class="track" id="track-blue"></div></div>
+      <div class="controls"><button data-action="toggle" data-horse="blue">スタート / ストップ</button></div>
+    </div>
+
+    <div class="horse green" data-horse="green">
+      <div class="label">緑</div>
+      <div class="slot-window"><div class="track" id="track-green"></div></div>
+      <div class="controls"><button data-action="toggle" data-horse="green">スタート / ストップ</button></div>
+    </div>
+
+    <div class="horse yellow" data-horse="yellow">
+      <div class="label">黄</div>
+      <div class="slot-window"><div class="track" id="track-yellow"></div></div>
+      <div class="controls"><button data-action="toggle" data-horse="yellow">スタート / ストップ</button></div>
+    </div>
+  </div>
+
+  <div class="global">
+    <button id="startAll">全頭スタート</button>
+    <button id="stopAll">全頭ストップ</button>
+    <button id="resetAll">全リセット</button>
+  </div>
+</div>
+
+<script>
+/* ---------- 設定 ---------- */
+// 候補と重み（案C）
+const OPTIONS = [
+  {v:2,w:25.00},{v:3,w:16.50},{v:4,w:12.50},{v:5,w:10.00},
+  {v:6,w:8.00},{v:7,w:7.50},{v:8,w:6.00},{v:9,w:5.00},
+  {v:10,w:1.0},{v:13,w:1.0},{v:15,w:1.0},{v:20,w:1.0},
+  {v:25,w:1.0},{v:30,w:1.0},{v:35,w:1.0},{v:40,w:1.0},
+  {v:45,w:1.0},{v:50,w:1.0}
+];
+const HORSES = ['red','blue','green','yellow'];
+const ITEM_HEIGHT = 64; // CSSと一致させる（レスポンシブ微差は許容）
+
+/* ---------- 状態 ---------- */
+const tracks = {};
+const state = {}; // {rolling, tickId}
+let usedFinals = [];
+
+/* ---------- 重み付き乱択（excludeで重複回避） ---------- */
+function weightedPick(exclude=[]){
+  const candidates = OPTIONS.filter(o => !exclude.includes(o.v));
+  if(candidates.length === 0) return null;
+  const total = candidates.reduce((s,o)=>s+o.w,0);
+  let r = Math.random()*total;
+  for(const c of candidates){
+    if(r < c.w) return c.v;
+    r -= c.w;
+  }
+  return candidates[candidates.length-1].v;
+}
+
+/* ---------- トラック初期化 ---------- */
+function makeItem(v){
+  const el = document.createElement('div');
+  el.className = 'item';
+  el.textContent = v + '倍';
+  return el;
+}
+function initTrack(h){
+  const track = document.getElementById('track-' + h);
+  track.innerHTML = '';
+  // 初期アイテム数
+  for(let i=0;i<12;i++){
+    track.appendChild(makeItem(OPTIONS[Math.floor(Math.random()*OPTIONS.length)].v));
+  }
+  track.style.transform = 'translateY(0px)';
+  tracks[h] = track;
+  state[h] = { rolling:false, tick:null, speed: null };
+}
+HORSES.forEach(initTrack);
+
+/* ---------- 高速回転ループ（requestAnimationFrame） ---------- */
+function startRolling(h){
+  if(state[h].rolling) return;
+  // リセット用に確定済が全て埋まっていれば消す
+  if(usedFinals.length === HORSES.length) usedFinals = [];
+  state[h].rolling = true;
+  state[h].speed = 30 + Math.random()*18; // px per frame approx
+  fastLoop(h);
+}
+function fastLoop(h){
+  if(!state[h].rolling) return;
+  // move by speed
+  const tr = tracks[h];
+  tr._pos = (tr._pos || 0) + state[h].speed;
+  if(tr._pos >= ITEM_HEIGHT){
+    tr._pos -= ITEM_HEIGHT;
+    // move first child to end
+    if(tr.firstElementChild){
+      tr.appendChild(tr.firstElementChild);
+    }
+  }
+  tr.style.transform = `translateY(-${tr._pos}px)`;
+  state[h].tick = requestAnimationFrame(()=>fastLoop(h));
+}
+
+/* ---------- 同時減速＆停止（メインの改善点） ---------- */
+/*
+  説明：
+  - stopAll() 呼び出し時に、まず全ホースの最終値を重複回避で決定（配列 finals）。
+  - 全ホースに対して同じ totalDuration （例 2200ms）で減速処理を行う。
+  - 減速は「nSteps 回のステップ」を行い、各ステップで1アイテム分（ITEM_HEIGHT）を
+    CSS変換で滑らかに移動させる方式。最後のステップで最終値を必ず先頭に挿入し、中央に来るよう整える。
+*/
+function stopAll(){
+  // only act on horses that are currently rolling; if none are rolling, nothing to do
+  const active = HORSES.filter(h=>state[h].rolling);
+  if(active.length === 0) return;
+
+  // choose unique finals
+  const finals = [];
+  active.forEach(()=>{ // build finals for active ones
+    let pick;
+    do { pick = weightedPick(finals); } while(finals.includes(pick));
+    finals.push(pick === null ? 2 : pick);
+  });
+
+  // Shared duration for simultaneous stop (2.2s)
+  const totalDuration = 2200;
+  const steps = 20; // number of item-shifts during slowing; larger => smoother but longer
+  const stepDur = totalDuration / steps;
+
+  // For each active horse, stop after performing steps
+  active.forEach((h, idx) => {
+    // ensure fast loop is cancelled
+    if(state[h].tick) { cancelAnimationFrame(state[h].tick); state[h].tick = null; }
+    // start slow sequence
+    performSlowStop(h, finals[idx], steps, stepDur);
+  });
+}
+
+// perform slow sequence for one horse
+function performSlowStop(h, finalVal, steps, stepDur){
+  const tr = tracks[h];
+  // We'll perform 'steps' shifts; in the last few shifts ensure finalVal is injected so it becomes visible
+  // Clear any running tick flags
+  state[h].rolling = true; // still considered rolling during slow
+  let currentStep = 0;
+
+  // Helper to do one shift (animate transform, then move first->end and append new item)
+  function oneShift(injectVal){
+    return new Promise(resolve => {
+      // animate transform: move from 0 -> -ITEM_HEIGHT with transition duration = stepDur*0.85
+      const dur = Math.max(80, stepDur * 0.85);
+      // set transition
+      tr.style.transition = `transform ${dur}ms linear`;
+      tr._pos = 0;
+      // schedule transform to -ITEM_HEIGHT (we are always moving by one item)
+      // To ensure smoothness, we shift existing first element out then append new one after transitionend
+      // Move transform
+      requestAnimationFrame(()=>{ tr.style.transform = `translateY(-${ITEM_HEIGHT}px)`; });
+      // after transition ends, reset transform and re-append
+      const onEnd = () => {
+        tr.style.transition = 'none';
+        tr.style.transform = 'translateY(0px)';
+        tr.removeEventListener('transitionend', onEnd);
+        // remove first and append a new one
+        if(tr.firstElementChild) tr.removeChild(tr.firstElementChild);
+        // decide next appended value: if injectVal provided, append that; else random
+        const val = (typeof injectVal !== 'undefined') ? injectVal : OPTIONS[Math.floor(Math.random()*OPTIONS.length)].v;
+        tr.appendChild(makeItem(val));
+        resolve();
+      };
+      tr.addEventListener('transitionend', onEnd);
+    });
+  }
+
+  // schedule sequential shifts
+  (async () => {
+    // Determine at which step to inject final so it becomes the visible item at the end:
+    // We'll inject finalVal on the last step (so after transition completes, the first element equals final)
+    for(let s=0;s<steps;s++){
+      // on last step, inject finalVal; for earlier steps, maybe occasional injects to nudge
+      const inject = (s === steps - 1) ? finalVal : (Math.random() < 0.18 ? finalVal : undefined);
+      await oneShift(inject);
+      currentStep++;
+      // small pause between shifts to create perceptible slowing: increase delay slightly
+      // but since each shift takes dur time (transition), we can wait a tiny bit before next shift
+      await new Promise(r=>setTimeout(r, 10));
+    }
+    // final alignment: ensure firstElementChild equals finalVal
+    const firstText = tr.firstElementChild ? tr.firstElementChild.textContent : '';
+    const currentVal = parseInt(firstText) || null;
+    if(currentVal !== finalVal){
+      // replace first element with finalVal to guarantee correctness
+      if(tr.firstElementChild) tr.firstElementChild.textContent = finalVal + '倍';
+    }
+    // finalize: show highlight and mark used
+    finalizeStop(h, finalVal);
+  })();
+}
+
+/* ---------- final display and highlight ---------- */
+function finalizeStop(h, finalVal){
+  // mark not rolling
+  state[h].rolling = false;
+  // record used
+  usedFinals.push(finalVal);
+  // highlight
+  const horseEl = document.querySelector(`.horse[data-horse="${h}"]`);
+  const tr = tracks[h];
+  // Ensure visible item displays finalVal centrally
+  if(tr.firstElementChild) tr.firstElementChild.textContent = finalVal + '倍';
+  // add classes for visual emphasis
+  if(tr.firstElementChild) tr.firstElementChild.classList.add('final');
+  if(horseEl) horseEl.classList.add('highlight');
+  setTimeout(()=>{
+    if(tr.firstElementChild) tr.firstElementChild.classList.remove('final');
+    if(horseEl) horseEl.classList.remove('highlight');
+  }, 900);
+}
+
+/* ---------- utility functions ---------- */
+function startAll(){
+  HORSES.forEach(h => {
+    if(!state[h].rolling) startRolling(h);
+  });
+}
+function resetAll(){
+  // clear any running loops
+  HORSES.forEach(h=>{
+    if(state[h].tick){ cancelAnimationFrame(state[h].tick); state[h].tick = null; }
+    state[h].rolling = false;
+    state[h].speed = null;
+    const tr = tracks[h];
+    tr.innerHTML = '';
+    for(let i=0;i<12;i++){
+      tr.appendChild(makeItem(OPTIONS[Math.floor(Math.random()*OPTIONS.length)].v));
+    }
+    tr.style.transition = 'none';
+    tr.style.transform = 'translateY(0px)';
+    const horseEl = document.querySelector(`.horse[data-horse="${h}"]`);
+    if(horseEl) horseEl.classList.remove('highlight');
+  });
+  usedFinals = [];
+}
+
+/* ---------- DOM events ---------- */
+document.getElementById('startAll').addEventListener('click', startAll);
+document.getElementById('stopAll').addEventListener('click', stopAll);
+document.getElementById('resetAll').addEventListener('click', resetAll);
+
+// Individual toggle buttons (start/stop single horse)
+document.addEventListener('click', (ev)=>{
+  const btn = ev.target.closest('button[data-action]');
+  if(!btn) return;
+  const action = btn.dataset.action;
+  const h = btn.dataset.horse;
+  if(action === 'toggle' && h){
+    if(state[h].rolling) {
+      // stop single horse but still use the same smoothing technique (quick per-horse)
+      // pick a final unique value
+      const exclude = usedFinals.slice();
+      const finalsCandidates = HORSES.filter(x=>state[x].rolling && x!==h).map(x=>null); // placeholder
+      let pick;
+      do{ pick = weightedPick(exclude); } while(exclude.includes(pick));
+      // perform a short slow stop for single (duration shorter so gameplay stays snappy)
+      performSlowStop(h, pick, 12, 120);
+    } else {
+      startRolling(h);
+    }
+  }
+});
+
+/* ---------- helper weightedPick used for individual toggle path ---------- */
+function weightedPick(exclude=[]){
+  return weightedPick_inner(exclude);
+}
+// avoid name clash
+function weightedPick_inner(exclude){
+  const candidates = OPTIONS.filter(o => !exclude.includes(o.v));
+  if(candidates.length === 0) return null;
+  const total = candidates.reduce((s,o)=>s+o.w,0);
+  let r = Math.random()*total;
+  for(const c of candidates){
+    if(r < c.w) return c.v;
+    r -= c.w;
+  }
+  return candidates[candidates.length-1].v;
+}
+</script>
+</body>
+</html>
